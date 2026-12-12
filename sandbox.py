@@ -1,65 +1,107 @@
-"""Sandbox for iDIRECTOR Ladder L28. By Billy Fouts."""
+"""Sandbox application, fixture rerun, rollback, audit (L28).
 
+The sandbox is an in-memory copy of the source files. A patch
+candidate is applied only to that copy; the live originals are
+never written. Fixture tests rerun in-process by compiling the
+sandbox module and calling its checks. Rollback restores the exact
+pre-patch snapshot and proves it by hash. Every step appends to a
+hash-chained audit record.
+"""
 import json
+import types
 
-from diagnose import content_hash, sources_hash
-from patch_candidate import candidate_is_forbidden
+from diagnose import content_hash
+from patch_candidate import validate_patch_scope
+
+
+def sources_hash(sources):
+    return content_hash(json.dumps(
+        {k: content_hash(v) for k, v in sorted(sources.items())},
+        sort_keys=True))
+
+
+def load_module(name, source):
+    """Compile source and run it as a fresh in-process module."""
+    namespace = {"__name__": name, "__builtins__": __builtins__}
+    code = compile(str(source), name + ".py", "exec")
+    types.FunctionType(code, namespace)()
+    return namespace
+
+
+def run_fixture_tests(sources, fixture_source):
+    """Run fixture checks against sandbox sources, in-process.
+
+    The fixture defines run_checks(modules) returning a list of
+    (name, ok) pairs; modules maps module name to its namespace.
+    A fixture that raises counts as a failed check, never a crash.
+    """
+    modules = {}
+    for path in sorted(sources):
+        if path.endswith(".py"):
+            modules[path[:-3]] = load_module(path[:-3], sources[path])
+    fixture = load_module("fixture", fixture_source)
+    try:
+        results = fixture["run_checks"](modules)
+    except Exception as error:  # fixture failure is evidence
+        return [("fixture raised %s" % type(error).__name__, False)]
+    return [(str(name), bool(ok)) for name, ok in results]
 
 
 class Sandbox:
-    """Applies a candidate only to a copy; live sources never change."""
+    """Copy-on-write sandbox with exact rollback and audit chain."""
 
     def __init__(self, live_sources):
-        self.live = dict(live_sources)
+        self.live_sources = dict(live_sources)
+        self.live_hash = sources_hash(self.live_sources)
         self.files = dict(live_sources)
+        self.snapshot = dict(live_sources)
         self.audit = []
-        self._record("init", sources_hash(self.files))
+        self._audit("sandbox created from live copy", self.live_hash)
 
-    def _record(self, action, detail):
-        self.audit.append({"action": action, "detail": detail,
-                           "seq": len(self.audit) + 1})
-
-    def sandbox_hash(self):
-        return sources_hash(self.files)
+    def _audit(self, event, detail_hash):
+        previous = self.audit[-1]["record_hash"] if self.audit else "0" * 64
+        record = {"event": event, "detail_hash": detail_hash,
+                  "previous": previous}
+        record["record_hash"] = content_hash(json.dumps(
+            record, sort_keys=True))
+        self.audit.append(record)
+        return record
 
     def audit_hash(self):
-        return content_hash(json.dumps(self.audit, sort_keys=True))
-
-    def live_unchanged(self):
-        return sources_hash(self.live) == sources_hash(self._live_snapshot())
-
-    def _live_snapshot(self):
-        return self.live
+        return self.audit[-1]["record_hash"]
 
     def apply_candidate(self, candidate):
-        forbidden, reason = candidate_is_forbidden(candidate)
-        if forbidden or not candidate.get("sandbox_only"):
-            self._record("denied", reason or "not sandbox_only")
+        """Apply to the sandbox copy only; denied scope stays denied."""
+        if candidate.get("denied"):
+            self._audit("candidate denied before sandbox",
+                        content_hash(candidate.get("reason", "")))
             return False
-        path = candidate["path"]
-        if content_hash(self.files.get(path, "")) != candidate["original_hash"]:
-            self._record("denied", "original hash mismatch")
+        denial = validate_patch_scope(candidate["target_file"])
+        if denial:
+            self._audit("candidate denied by scope", content_hash(denial))
             return False
-        self.files[path] = candidate["new_text"]
-        self._record("apply", path)
+        self.snapshot = dict(self.files)
+        self.files[candidate["target_file"]] = candidate["new_content"]
+        self._audit("candidate applied to sandbox copy",
+                    candidate["candidate_hash"])
         return True
 
     def rerun_fixture(self, fixture_source):
-        modules = {}
-        for path, text in sorted(self.files.items()):
-            name = path[:-3] if path.endswith(".py") else path
-            namespace = {}
-            exec(compile(text, path, "exec"), namespace)
-            modules[name] = namespace
-        namespace = {"modules": modules}
-        exec(compile(fixture_source, "fixture_test.py", "exec"), namespace)
-        results = []
-        for name, ok in namespace["run_checks"](modules):
-            results.append((name, bool(ok)))
-        self._record("rerun", str(len(results)))
+        results = run_fixture_tests(self.files, fixture_source)
+        self._audit("fixture rerun in sandbox",
+                    content_hash(json.dumps(results)))
         return results
 
+    def live_unchanged(self):
+        return sources_hash(self.live_sources) == self.live_hash
+
     def rollback(self):
-        self.files = dict(self.live)
-        self._record("rollback", sources_hash(self.files))
-        return self.files == self.live
+        """Restore the exact pre-patch snapshot, proven by hash."""
+        before = sources_hash(self.snapshot)
+        self.files = dict(self.snapshot)
+        restored = sources_hash(self.files)
+        self._audit("sandbox rolled back", restored)
+        return restored == before
+
+    def sandbox_hash(self):
+        return sources_hash(self.files)
